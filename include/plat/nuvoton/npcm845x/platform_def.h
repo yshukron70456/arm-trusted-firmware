@@ -118,7 +118,7 @@
 /* NPCM845x uses 3 upper secure priority bits for EHF dispatching. */
 #define PLAT_PRI_BITS U(3)
 
-/* EHF priority used by the watchdog firmware-first dispatcher and reset SGI. */
+/* EHF priority used by the watchdog firmware-first dispatcher and pre-reset SGI. */
 #define PLAT_WDG_PRI U(0x20)
 
 #if NPCM845X_OPTEE_FWD
@@ -128,9 +128,6 @@
  * runs and forwards them to OP-TEE as S-EL1 interrupts.
  */
 #define PLAT_OPTEE_FWD_PRI	U(0x00)
-/* Interrupts BL31 configures for the OP-TEE forwarding test */
-#define OPTEE_FWD_TIMER_ID	29U	/* secure physical timer PPI (CNTPS) */
-#define OPTEE_FWD_SGI_ID	8U	/* a secure SGI */
 
 #define PLAT_EHF_DESC EHF_PRI_DESC(PLAT_PRI_BITS, PLAT_WDG_PRI), \
 		      EHF_PRI_DESC(PLAT_PRI_BITS, PLAT_OPTEE_FWD_PRI)

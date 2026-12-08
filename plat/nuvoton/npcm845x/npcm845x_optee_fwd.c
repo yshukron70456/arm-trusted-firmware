@@ -21,12 +21,12 @@
  *
  * The opposite direction is a small SiP service, for the interrupts
  * that BL31 owns but that were taken while OP-TEE runs (watchdog pre-timeout
- * and the stop SGI of the reset code in npcm845x_psci.c). With the GICv2
- * those are Group 0 as well, so they reach OP-TEE at S-EL1 and BL31 is not
- * involved. OP-TEE (plat-nuvoton/optee_wdg_fwd.c) recognises them and calls
- * BL31 (secure callers only; both calls never return):
- *   0x82000112  watchdog pre-timeout: stop the other CPUs, then this one
- *   0x82000113  stop SGI: stop this CPU
+ * and the pre-reset SGI in npcm845x_psci.c). With the GICv2 those are
+ * Group 0 as well, so they reach OP-TEE at S-EL1 and BL31 is not involved.
+ * OP-TEE (plat-nuvoton/optee_wdg_fwd.c) recognises them and calls BL31
+ * (secure callers only; both calls never return):
+ *   0x82000112  handle watchdog pre-reset services
+ *   0x82000113  handle pre-reset SGI service
  *
  * The context switch into OP-TEE is not reimplemented here: it is done by the
  * OP-TEE dispatcher's own S-EL1 interrupt handler. Its address is picked up
@@ -55,7 +55,7 @@
 #include "opteed_private.h"
 
 #define OPTEE_FWD_FID_WDG_PRETIMEOUT	0x82000112U
-#define OPTEE_FWD_FID_WDG_STOP_CPU	0x82000113U
+#define OPTEE_FWD_FID_PRERESET_SGI	0x82000113U
 
 /*
  * The OP-TEE dispatcher's S-EL1 interrupt handler, opteed_sel1_interrupt_handler(),
@@ -162,10 +162,10 @@ static uintptr_t optee_fwd_smc_handler(uint32_t smc_fid, u_register_t x1,
 
 	switch (smc_fid) {
 	case OPTEE_FWD_FID_WDG_PRETIMEOUT:
-	case OPTEE_FWD_FID_WDG_STOP_CPU:
+	case OPTEE_FWD_FID_PRERESET_SGI:
 		/*
-		 * These park the calling CPU: only OP-TEE may ask for it, the
-		 * non-secure world must not be able to stop CPUs.
+		 * Pre-reset service entry: only OP-TEE (secure world) may
+		 * invoke these calls; refuse non-secure callers.
 		 */
 		if (!is_caller_secure(flags)) {
 			SMC_RET1(handle, SMC_UNK);

@@ -10,7 +10,6 @@
 #include <drivers/arm/gicv2.h>
 #include <plat/common/platform.h>
 #include <platform_def.h>
-#include <common/debug.h>
 
 static const interrupt_prop_t g0_interrupt_props[] = {
 	INTR_PROP_DESC(FIQ_SMP_CALL_SGI, PLAT_WDG_PRI,
@@ -21,12 +20,6 @@ static const interrupt_prop_t g0_interrupt_props[] = {
 			GICV2_INTR_GROUP0, GIC_INTR_CFG_LEVEL),
 	INTR_PROP_DESC(NPCM845X_WDG_INT2, PLAT_WDG_PRI,
 			GICV2_INTR_GROUP0, GIC_INTR_CFG_LEVEL),
-#if NPCM845X_OPTEE_FWD
-	INTR_PROP_DESC(OPTEE_FWD_TIMER_ID, PLAT_OPTEE_FWD_PRI,
-			GICV2_INTR_GROUP0, GIC_INTR_CFG_LEVEL),
-	INTR_PROP_DESC(OPTEE_FWD_SGI_ID, PLAT_OPTEE_FWD_PRI,
-			GICV2_INTR_GROUP0, GIC_INTR_CFG_EDGE),
-#endif
 };
 
 static unsigned int target_mask_array[PLATFORM_CORE_COUNT];

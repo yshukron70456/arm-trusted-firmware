@@ -28,11 +28,10 @@
 #define ADP_STOPPED_APPLICATION_EXIT 0x20026
 
 /*
- * State for quiescing secondary CPUs before system reset.
- * Each CPU sets its bit in cpus_stopped when it enters the stop handler.
- * The resetting CPU polls this value to know all others are parked.
+ * Per-CPU state for pre-reset service synchronisation.
+ * Each CPU sets its bit in prereset_done once its pre-reset handling finishes.
  */
-static volatile uint32_t cpus_stopped;
+static volatile uint32_t prereset_done;
 static volatile uint32_t online_cpus = (U(1) << PLAT_PRIMARY_CPU);
 static spinlock_t reset_lock;
 
@@ -55,7 +54,7 @@ static void npcm845x_mark_cpu_online(unsigned int cpu_id)
 {
 	spin_lock(&reset_lock);
 	online_cpus |= (U(1) << cpu_id);
-	cpus_stopped &= ~(U(1) << cpu_id);
+	prereset_done &= ~(U(1) << cpu_id);
 	spin_unlock(&reset_lock);
 }
 
@@ -63,23 +62,23 @@ static void npcm845x_mark_cpu_offline(unsigned int cpu_id)
 {
 	spin_lock(&reset_lock);
 	online_cpus &= ~(U(1) << cpu_id);
-	cpus_stopped &= ~(U(1) << cpu_id);
+	prereset_done &= ~(U(1) << cpu_id);
 	spin_unlock(&reset_lock);
 }
 
-static uint32_t npcm845x_prepare_stop_targets(unsigned int cpu_id)
+static uint32_t npcm845x_prereset_targets(unsigned int cpu_id)
 {
 	uint32_t targets;
 
 	spin_lock(&reset_lock);
 	targets = online_cpus & ~(U(1) << cpu_id);
-	cpus_stopped &= ~targets;
+	prereset_done &= ~targets;
 	spin_unlock(&reset_lock);
 
 	return targets;
 }
 
-static void npcm845x_raise_stop_sgis(uint32_t targets)
+static void npcm845x_raise_prereset_sgis(uint32_t targets)
 {
 	for (unsigned int i = 0; i < PLATFORM_CORE_COUNT; i++) {
 		if ((targets & (U(1) << i)) != 0U) {
@@ -290,65 +289,54 @@ void npcm845x_pwr_domain_suspend_finish(const psci_power_state_t *target_state)
 
 
 /*
- * Quiesce the other CPUs: send the stop SGI to every other online CPU and
- * wait until they have all parked.
+ * Run pre-reset synchronisation across the other online CPUs: signal the
+ * pre-reset SGI and wait until their pre-reset handling has completed.
  */
-static void npcm845x_stop_others(unsigned int cpu_id)
+static void npcm845x_prereset_sync_others(unsigned int cpu_id)
 {
-	uint32_t all_stopped = npcm845x_prepare_stop_targets(cpu_id);
+	uint32_t targets = npcm845x_prereset_targets(cpu_id);
 
-	/* Send stop SGI to every other online CPU */
-	npcm845x_raise_stop_sgis(all_stopped);
+	npcm845x_raise_prereset_sgis(targets);
 
-	/* Wait until all other online CPUs have parked */
-	while ((cpus_stopped & all_stopped) != all_stopped) {
+	while ((prereset_done & targets) != targets) {
 		;
 	}
 }
 
 /*
- * Stop this CPU: drain its memory transactions, signal that it has stopped
- * and park it in WFI, never to return.
+ * Complete pre-reset handling on this CPU: drain outstanding memory
+ * transactions, record completion, end the EL3 interrupt if one was
+ * acknowledged here, and wait in WFI for the reset.
  *
- * @intr_raw: value acknowledged from the GIC, ended before parking. Pass
- *	      INTR_ID_UNAVAILABLE when the interrupt was not acknowledged by
- *	      BL31 (the SMC path from OP-TEE): the interrupt then stays active,
- *	      which only keeps lower priority interrupts away from a CPU that
- *	      is parked anyway.
+ * @intr_raw: value acknowledged from the GIC, or INTR_ID_UNAVAILABLE when
+ *	      entered via the SMC path from OP-TEE (where OP-TEE acknowledged
+ *	      the interrupt).
  */
-static void __dead2 npcm845x_park_this_cpu(unsigned int cpu_id,
-					   uint32_t intr_raw)
+static void __dead2 npcm845x_prereset_finish(unsigned int cpu_id,
+					     uint32_t intr_raw)
 {
 	/* Drain all outstanding memory transactions on this CPU */
 	dsbsy();
 	isb();
 
-	/* Signal that this CPU has stopped */
 	spin_lock(&reset_lock);
-	cpus_stopped |= (1U << cpu_id);
+	prereset_done |= (1U << cpu_id);
 	dsb();
 	spin_unlock(&reset_lock);
 
-	/* Complete the active EL3 interrupt before parking this CPU. */
 	if (intr_raw != INTR_ID_UNAVAILABLE) {
 		plat_ic_end_of_interrupt(intr_raw);
 	}
 
-	/* Park forever -- never return to the non-secure world */
 	while (1) {
 		wfi();
 	}
 }
 
 /*
- * EL3 interrupt handler invoked on secondary CPUs when a system reset
- * is requested.  The CPU acknowledges the SGI, signals that it has
- * stopped, and parks in WFI so that no further memory accesses are
- * generated before the SWRST1 fires.
- *
- * It only runs for interrupts taken while the non-secure world runs. While
- * OP-TEE runs the same interrupts are taken at S-EL1 and OP-TEE hands them to
- * npcm845x_from_secure() below.
+ * EL3 handler for watchdog pre-timeout and pre-reset SGI interrupts taken
+ * while the non-secure world runs. While OP-TEE runs, the same interrupts are
+ * taken at S-EL1 and OP-TEE hands them to npcm845x_from_secure() below.
  */
 static int npcm845x_wd_ehf_handler(uint32_t intr_raw, uint32_t flags,
 				   void *handle, void *cookie)
@@ -364,38 +352,35 @@ static int npcm845x_wd_ehf_handler(uint32_t intr_raw, uint32_t flags,
 		return 0;
 	}
 
-	/* Pre-timeout FIQ: stop the other CPUs before the watchdog fires */
+	/* Handle watchdog pre-reset services */
 	if (npcm845x_is_watchdog_pretimeout_irq(irq)) {
-		npcm845x_stop_others(cpu_id);
+		npcm845x_prereset_sync_others(cpu_id);
 	} else if (irq != FIQ_SMP_CALL_SGI) {
 		panic();
 	}
 
-	npcm845x_park_this_cpu(cpu_id, intr_raw);
+	npcm845x_prereset_finish(cpu_id, intr_raw);
 }
 
 /*
- * Entry for the watchdog interrupts that were taken at S-EL1 while OP-TEE ran.
- * GICv2 Group 0 is signalled as FIQ and BL31 only owns it while the non-secure
- * world runs, so OP-TEE takes (and acknowledges) these itself. It does not
- * know them and calls here, through the SiP service in npcm845x_optee_fwd.c,
- * to run the same code as npcm845x_wd_ehf_handler().
+ * Entry for the watchdog pre-timeout and pre-reset SGI interrupts taken at
+ * S-EL1 while OP-TEE ran. GICv2 Group 0 is signalled as FIQ and BL31 only
+ * owns it while the non-secure world runs, so OP-TEE takes (and acknowledges)
+ * these itself and calls here through the SiP service in npcm845x_optee_fwd.c
+ * to run the same pre-reset services as npcm845x_wd_ehf_handler().
  *
- * @pretimeout: true for a watchdog pre-timeout (INTID 79, 80, 81): stop the
- *		other CPUs, then this one. false for the stop SGI
- *		(FIQ_SMP_CALL_SGI): stop this CPU only.
- *
- * Never returns: the CPU is parked until the watchdog resets the system.
+ * @pretimeout: true for a watchdog pre-timeout (INTID 79, 80, 81), false for
+ *		the pre-reset SGI (FIQ_SMP_CALL_SGI).
  */
 void __dead2 npcm845x_from_secure(bool pretimeout)
 {
 	unsigned int cpu_id = plat_my_core_pos();
 
 	if (pretimeout) {
-		npcm845x_stop_others(cpu_id);
+		npcm845x_prereset_sync_others(cpu_id);
 	}
 
-	npcm845x_park_this_cpu(cpu_id, INTR_ID_UNAVAILABLE);
+	npcm845x_prereset_finish(cpu_id, INTR_ID_UNAVAILABLE);
 }
 
 void npcm845x_wd_ehf_setup(void)
@@ -410,29 +395,21 @@ void __dead2 npcm845x_system_reset(void)
 
 	NOTICE("%s() nuvoton_psci\n", __func__);
 	unsigned int my_cpu = plat_my_core_pos();
-	uint32_t all_stopped;
+	uint32_t targets;
 
 	console_flush();
 
 	dsbsy();
 	isb();
 
-	/*
-	 * Send an EL3 SGI to every other CPU so that they stop all
-	 * memory accesses and park in WFI before SWRST1 is triggered.
-	 */
-	all_stopped = npcm845x_prepare_stop_targets(my_cpu);
-	npcm845x_raise_stop_sgis(all_stopped);
+	/* Run pre-reset services across the other online CPUs before SWRST1 */
+	targets = npcm845x_prereset_targets(my_cpu);
+	npcm845x_raise_prereset_sgis(targets);
 
-	/* Wait until every other online CPU has acknowledged and parked */
-	while ((cpus_stopped & all_stopped) != all_stopped) {
+	while ((prereset_done & targets) != targets) {
 		;
 	}
 
-	/*
-	 * All other CPUs are in WFI with no pending memory accesses.
-	 * Safe to trigger SW1 reset.
-	 */
 	dsbsy();
 	isb();
 
